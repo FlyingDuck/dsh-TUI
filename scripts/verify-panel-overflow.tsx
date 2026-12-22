@@ -31,6 +31,7 @@
  * Run: node --import tsx/esm scripts/verify-panel-overflow.tsx
  * Add --capture to print the rendered OAuth viewport for PR documentation.
  */
+import './lib/fake-home.mjs' // must stay first: DATA_DIR resolves at import time
 import './lib/default-lang-zh.mjs'
 import type { PermissionPanelSource } from '../src/channel/permissions.js'
 process.env.FORCE_COLOR = '3'
@@ -358,9 +359,9 @@ Object.assign(channel, {
 })
 const fullFooterVisible = (): boolean => {
   const screen = rows()
-  // Narrow status rows keep the percentage but may drop the `ctx` label and
-  // counts. Still require the separate bar immediately above and room below.
-  const statusRow = screen.findIndex(line => line.includes('deepseek-v4') && line.includes('12%'))
+  // Narrow status rows keep the percentage and may middle-elide the model name
+  // (`deepsee…-flash`) while dropping `ctx` labels and counts.
+  const statusRow = screen.findIndex(line => (line.includes('deepseek-v4') || line.includes('deepsee…-flash')) && line.includes('12%'))
   return statusRow > 0 && statusRow < stdout.rows - 1
     && screen[statusRow - 1]?.includes('12.0%') === true
     && (stdout.columns < COLS || screen[statusRow]?.includes('ctx') === true)

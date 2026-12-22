@@ -1628,9 +1628,14 @@ function renderNodeToOutput(
         // stickyScroll below) so the "N new messages" pill clears once the
         // user scrolls home — otherwise sticky stays broken until the next
         // content growth, and an idle stream leaves the pill stuck.
+        // `followBottom={false}` opts a list out of the positional pin while
+        // leaving explicit scrolling (and an explicit stickyScroll) intact.
+        const followBottom = node.attributes['followBottom'] !== false
+          && node.attributes['followBottom'] !== 'false'
         const atBottom =
           sticky ||
-          (scrollTopBeforeFollow >= prevMaxScroll &&
+          (followBottom &&
+            scrollTopBeforeFollow >= prevMaxScroll &&
             (grew || scrollTopBeforeFollow >= maxScroll))
         if (atBottom && (node.pendingScrollDelta ?? 0) >= 0 && !shrunk) {
           node.scrollTop = maxScroll
@@ -1667,8 +1672,9 @@ function renderNodeToOutput(
         let cur = node.scrollTop ?? 0
         // An explicit jump resets scrollPaintedTop. Resolve its baseline after
         // anchor/bottom positioning but before a same-batch wheel is drained.
+        // Match the paint clamp: normalizing a negative anchor is not a scroll.
         const followOrigin = node.scrollPaintedTop === undefined
-          ? shrunk && !sticky ? cur : Math.max(0, Math.min(cur, maxScroll))
+          ? Math.max(0, shrunk && !sticky ? cur : Math.min(cur, maxScroll))
           : scrollTopBeforeFollow
         const pending = node.pendingScrollDelta
         const cMin = node.scrollClampMin
@@ -1715,7 +1721,7 @@ function renderNodeToOutput(
         // issue #421; repro-resize-blank). Clamping a sticky view to the shrunken
         // maxScroll is exactly its contract — show the bottom.
         let scrollTop =
-          shrunk && !sticky ? cur : Math.max(0, Math.min(cur, maxScroll))
+          Math.max(0, shrunk && !sticky ? cur : Math.min(cur, maxScroll))
         // Virtual-scroll clamp: if scrollTop raced past the currently-mounted
         // range (burst PageUp before React re-renders), render at the EDGE of
         // the mounted children instead of blank spacer. Do NOT write back to
@@ -1809,7 +1815,11 @@ function renderNodeToOutput(
         // new-messages pill stuck at its peak count. Only restores a flag
         // that was explicitly broken by scrollTo/scrollBy (=== false);
         // shrink-artifact frames and still-draining scrolls are excluded.
+        // `followBottom={false}` opts out here too: an explicit scroll that
+        // lands on the bottom (including a fitting list where maxScroll is 0)
+        // must not re-arm the positional follow that :1637 just disabled.
         if (
+          followBottom &&
           !shrunk &&
           node.stickyScroll === false &&
           node.pendingScrollDelta === undefined &&

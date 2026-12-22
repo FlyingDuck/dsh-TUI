@@ -16,8 +16,8 @@
  * Run: node --import tsx/esm scripts/verify-rollover-screen.tsx
  * Exits non-zero on any assertion failure (CI gate).
  */
+import './lib/fake-home.mjs' // must stay first: DATA_DIR resolves at import time
 import './lib/default-lang-zh.mjs'
-import './lib/fake-home.mjs'
 
 process.env.FORCE_COLOR = '3'
 process.env.DSH_TUI_THEME = 'dark'

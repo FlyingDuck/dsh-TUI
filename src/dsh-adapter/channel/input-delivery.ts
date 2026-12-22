@@ -56,6 +56,9 @@ export interface UserTextOrigin {
    *  `consumeAttachedContexts`): the same one-shot rule as the selection, and
    *  the reason a chip can never ride along with a second submission. */
   readonly attachedContexts: readonly AttachedContext[]
+  /** Text the channel generated itself (see `deliverGeneratedText`): it took
+   *  none of the composer's staged context and carries no `@` references. */
+  readonly generated?: true
 }
 
 /** Input FIFO, staged attachments and decision notice timers share one lifetime. */
@@ -254,10 +257,34 @@ export function createInputDelivery(
   }
 
   /**
+   * The origin of text the channel generates itself (a timeline request or
+   * note): the same session binding and generation as a typed submit, so the
+   * stale fence and the `tui/input` admission apply unchanged — but none of
+   * the composer's staged context. Staged images, the IDE selection and the
+   * "Send to Chat" chips are neither read nor consumed (they stay for the
+   * user's next submit), and with no fs surface the text's `@` tokens (plan
+   * titles quote paths) never resolve into file attachments.
+   */
+  const captureGeneratedOrigin = (): UserTextOrigin => ({
+    session: binding.session,
+    agentId: state().agentId,
+    generation: state().agentBindingGeneration,
+    cwd: state().cwd,
+    workingDirectory: sessionWorkingDirectory(state()),
+    fs: undefined,
+    attachments: undefined,
+    stagedImages: new Map(),
+    selection: undefined,
+    attachedContexts: [],
+    generated: true,
+  })
+
+  /**
    * Expand the text's `@` mentions and deliver ONE user message: the typed
    * text stays the first content block (the transcript bubble renders it —
    * never the file dump) and each resolved reference appends a model-facing
    * attachment block. The pending preview tracks the typed text.
+   * @returns whether the session accepted the message.
    */
   const deliverUserText = async (
     text: string,
@@ -266,13 +293,14 @@ export function createInputDelivery(
     origin: UserTextOrigin,
     seed: UserMessage,
     attach?: UserMessage,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const orderedImages = orderedComposerImages(text, images, origin.stagedImages)
     // A `[Image #N]` placeholder whose staging was evicted (FIFO cap) or
     // whose draft capability was lost (history/rewind/session switch) would
     // otherwise ship as plain text with no image attached — warn loudly,
     // deliver unchanged (the text is the user's; rewriting is worse).
-    const stale = firstStaleComposerToken(text, orderedImages)
+    // Generated text never had a draft: a bracket in it is not a placeholder.
+    const stale = origin.generated === true ? undefined : firstStaleComposerToken(text, orderedImages)
     if (stale !== undefined) {
       notify(t('input-image-token-stale', { token: stale }), { color: 'warning', timeoutMs: 5000 })
     }
@@ -288,7 +316,7 @@ export function createInputDelivery(
     // agent may receive a message assembled for a different conversation.
     if (!current(origin)) {
       notify(t('ext-stale-dropped'), { color: 'warning', timeoutMs: 4000 })
-      return
+      return false
     }
     // IDE selection consumption: append the ENQUEUE-time selection as its own
     // attached-file block — direct construction, never text parsing, failures
@@ -299,7 +327,7 @@ export function createInputDelivery(
     // mention/selection attachments. Unlike the selection there is nothing to
     // resolve and nothing that can fail — the body is already in hand.
     appendAttachedContextBlocks(expansion.blocks, origin.attachedContexts)
-    if (!current(origin)) return
+    if (!current(origin)) return false
     const message = freezeMessage({ ...seed, content: expansion.blocks })
     if (selectionAttached !== undefined) rememberSelection(message.id, selectionAttached)
     // The message is real from here on: remember its attached context BEFORE
@@ -326,7 +354,7 @@ export function createInputDelivery(
       const entry = submissions.get(message.id)
       if (entry !== undefined) entry.submitted = true
       const result = await receipt
-      if (!current(origin) || !submissions.has(message.id)) return
+      if (!current(origin) || !submissions.has(message.id)) return false
       // A backend refusal need not emit pending.changed. Retire its preview
       // and attached context here, and show the refusal instead of queuing it.
       // An ended session refuses every retry: its text stays as a held dock
@@ -349,14 +377,14 @@ export function createInputDelivery(
           transition(message.id, 'failed', reason)
           notify(reason, { color: 'warning', timeoutMs: 4000 })
         }
-        return
+        return false
       }
       if (result.handled === true) {
         const changed = forgetOutgoing(message.id)
         attachedByMessageId.delete(message.id)
         untrackPending(message.id)
         if (changed) outgoingState?.().emit()
-        return
+        return true
       }
       transition(message.id, 'queued')
     } catch (error) {
@@ -391,6 +419,7 @@ export function createInputDelivery(
         timeoutMs: 4000,
       })
     }
+    return true
   }
   /**
    * RFC 0005 D-8: a flow parked on a plugin decision must be user-observable.
@@ -466,7 +495,7 @@ export function createInputDelivery(
     origin: UserTextOrigin,
     seed: UserMessage,
     attach?: UserMessage,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     // Stale detection compares the SESSION REFERENCE, not the id: session ids
     // are reusable (A → /new → /resume A lands back on the same id with a
     // fresh session), so an id check has an ABA hole. Both origin values are
@@ -480,7 +509,7 @@ export function createInputDelivery(
     }
     // A follower can wait behind an older slow decision while /new replaces
     // the session. Do not even expose that stale text to plugins.
-    if (dropIfStale()) return
+    if (dropIfStale()) return false
     const decision = await withDecisionPending('tui/input', ctx.dispatchDecision('tui/input', {
       text,
       delivery: placement === 'steer' ? 'steer' : 'followup',
@@ -489,7 +518,7 @@ export function createInputDelivery(
     }, normalizeInputDecision), origin)
     // Staleness wins over cancel/handled: an old plugin result must neither
     // toast into nor claim input from the replacement session.
-    if (dropIfStale()) return
+    if (dropIfStale()) return false
     if (decision !== undefined) {
       // Both intercepts toast — a bare {cancel}/{handled} must not make the
       // typed line vanish silently (the host-localized fallback mirrors the
@@ -497,25 +526,27 @@ export function createInputDelivery(
       if ('cancel' in decision) {
         transition(seed.id, 'failed', decision.reason ?? t('ext-action-cancelled'))
         notify(decision.reason ?? t('ext-action-cancelled'), { color: 'warning', timeoutMs: 4000 })
-        return
+        return false
       }
+      // A handled line never reached the session either.
       if ('handled' in decision) {
         if (forgetOutgoing(seed.id)) outgoingState?.().emit()
         notify(decision.notice ?? t('ext-action-handled'), { timeoutMs: 4000 })
-        return
+        return false
       }
       text = decision.text.trim()
     }
     try {
-      await deliverUserText(text, placement, images, origin, seed, attach)
+      return await deliverUserText(text, placement, images, origin, seed, attach)
     } catch (error: unknown) {
       // The FIFO must survive a failed expansion/send: surface it, then let
       // the next input proceed through the settled inputChain.
-      if (!current(origin) || !submissions.has(seed.id)) return
+      if (!current(origin) || !submissions.has(seed.id)) return false
       const message = error instanceof Error ? error.message : String(error)
       transition(seed.id, submissions.get(seed.id)!.submitted ? 'uncertain' : 'failed', message)
       logForDebugging(`submit: delivery failed (${message})`)
       notify(t(submissions.get(seed.id)?.submitted === true ? 'input-delivery-uncertain' : 'send-failed', { err: message }), { color: 'error' })
+      return false
     }
   }
   const dispatchUserText = (
@@ -558,7 +589,7 @@ export function createInputDelivery(
     }
     dispatched += 1
     inFlight.push({ id: message.id, text })
-    inputChain = inputChain.then(() => runUserTextDecision(text.trim(), placement, capturedImages, origin, message, companion)).catch((error: unknown) => {
+    inputChain = inputChain.then(async () => { await runUserTextDecision(text.trim(), placement, capturedImages, origin, message, companion) }).catch((error: unknown) => {
       // Preparation/decision failure is definite: submit has not run yet.
       if (current(origin) && submissions.has(message.id)) {
         const reason = error instanceof Error ? error.message : String(error)
@@ -569,6 +600,36 @@ export function createInputDelivery(
     }).finally(() => {
       const index = inFlight.findIndex(entry => entry.id === message.id)
       if (index !== -1) inFlight.splice(index, 1)
+    })
+  }
+  /**
+   * Deliver text the channel generated itself (a timeline request or note):
+   * the same FIFO, stale fence, `tui/input` decision and session submit as a
+   * typed line, from {@link captureGeneratedOrigin} — the composer's staged
+   * context is left alone for the user's next submit.
+   * @returns whether the session accepted the message: false when a plugin
+   *   cancelled or handled it, the session changed, the backend refused it,
+   *   or the send failed (each already notified on the way).
+   */
+  const deliverGeneratedText = (text: string, placement: PendingMessage['placement']): Promise<boolean> => {
+    const origin = captureGeneratedOrigin()
+    const message = createUserMessage({ content: [{ type: 'text', text: text.trim() }], source: { kind: 'user' } })
+    submissions.set(message.id, { origin, submitted: false })
+    dispatched += 1
+    inFlight.push({ id: message.id, text })
+    const run = inputChain.then(() => runUserTextDecision(text.trim(), placement, [], origin, message))
+    inputChain = run.then(() => undefined, (error: unknown) => {
+      ctx.logger.warn('dsh-tui: tui/input dispatch failed: %o', error)
+    }).finally(() => {
+      const index = inFlight.findIndex(entry => entry.id === message.id)
+      if (index !== -1) inFlight.splice(index, 1)
+    })
+    return run.then(accepted => {
+      if (!accepted) submissions.delete(message.id)
+      return accepted
+    }, () => {
+      submissions.delete(message.id)
+      return false
     })
   }
   /** Public companion for callers that own a line but not a draft (skill
@@ -647,6 +708,7 @@ export function createInputDelivery(
       ...(inFlight[0] === undefined ? {} : { parked: inFlight[0].text }),
     }),
     deliverUserText: deliverUserTextNow,
+    deliverGeneratedText,
     claimAttachments,
     retireAttachment,
     withDecisionPending,

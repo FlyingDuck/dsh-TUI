@@ -2,7 +2,7 @@
  * InfoPanel — 侧栏「信息」面板：把当前会话的运行信息分组、紧凑地列出。
  *
  * 口径与状态栏完全一致：上下文占用（formatContextUsage + contextPressureStep
- * 阈值配色）、缓存命中（formatCacheHitRate）、TPS（tpsStats / speedColor）、
+ * 阈值配色）、缓存命中（formatCacheHitRateFor + statusBar.cacheScope）、TPS（tpsStats / speedColor）、
  * 花费（estimateSessionCostSnapshotCny 同一套门控）、模式名（modeDisplayName）、
  * cwd 展示折叠（formatProject）。本组件不推导任何新口径，只重排布局。
  *
@@ -16,15 +16,16 @@ import { Box, Text, ScrollBox, type ScrollBoxHandle } from '../../ui.js'
 import { stringWidth } from '../../ink/stringWidth.js'
 import { t } from '../../i18n.js'
 import { formatTokens } from '../../terminal-utils/format.js'
-import { formatContextUsage } from '../../tuiDisplayPrefs.js'
+import { formatCacheHitRateFor, formatContextUsage, normalizeStatusBar } from '../../tuiDisplayPrefs.js'
 import { modeDisplayName, type SessionModeSpec } from '../../sessionModes.js'
 import { estimateSessionCostSnapshotCny, isDeepSeekOfficialProvider, isPeakHour } from '../../deepseekPricing.js'
-import { formatCacheHitRate, formatCostReport } from '../../screens/StatusLine.js'
+import { formatCostReport } from '../../screens/StatusLine.js'
 import { contextPressureStep, speedColor } from '../../screens/StatusMetrics.js'
 import { formatProject } from '../../sessions/format.js'
 import { gitStatusSuffix } from '../../utils/gitStatus.js'
 import { homeDir } from '../../utils/paths.js'
 import { Divider } from '../design-system/Divider.js'
+import { cleanRenderText } from '../../channel/sanitize.js'
 import { useSidePanelChannel } from './SidePanelRuntimeContext.js'
 import { usePanelInput } from './usePanelInput.js'
 import type { PanelProps } from './types.js'
@@ -72,6 +73,7 @@ export function InfoPanel({ width, height, focused, visible }: PanelProps): Reac
 
   const usage = channel.lastUsage
   const used = contextUsedOf(channel)
+  const executionHost = channel.executionHost
   const displayCwd = channel.displayCwd === channel.cwd
     ? formatProject(channel.cwd, homeDir())
     : channel.displayCwd
@@ -92,7 +94,11 @@ export function InfoPanel({ width, height, focused, visible }: PanelProps): Reac
     ? (used / channel.contextWindow) * 100
     : undefined
   const contextStep = contextPct !== undefined ? contextPressureStep(contextPct) : undefined
-  const cacheText = formatCacheHitRate(usage) ?? none
+  // 缓存命中跟随 statusBar.cacheScope（与状态栏同一档位）。面板是纵向 Row
+  // 布局、宽度来自 PanelProps 而非终端 columns，不套 resolveCacheScope 做
+  // 宽度降级——`both` 在信息栏始终是 `request/session`。
+  const cacheScope = normalizeStatusBar(channel.statusBar).cacheScope
+  const cacheText = formatCacheHitRateFor(cacheScope, usage, channel.tokens) ?? none
   // 花费：与状态栏同一规则——后端自报的会话花费（Claude `total_cost_usd`）
   // 优先；否则官方 DeepSeek 路由 + 有计价金额或未计价 token。
   // oxlint-disable-next-line typescript/no-unnecessary-condition -- partial embedder channels omit the report
@@ -129,7 +135,7 @@ export function InfoPanel({ width, height, focused, visible }: PanelProps): Reac
       Math.max(...[
         t('info-row-title'), t('info-row-session-id'), t('info-row-agent-id'), t('info-row-cwd'),
         t('info-row-branch'), t('info-row-current-cwd'), t('info-row-current-branch'),
-        t('info-row-model'), t('info-row-effort'), t('info-row-mode'),
+        t('info-row-exec-host'), t('info-row-model'), t('info-row-effort'), t('info-row-mode'),
         t('info-row-approval'), t('info-row-context'), t('info-row-window'), t('info-row-tokens'),
         t('info-row-cache'), t('info-row-cost'), t('info-row-tps'), t('info-row-status'),
         t('info-row-activity'), t('info-row-jobs'), t('info-row-subagents'),
@@ -179,6 +185,10 @@ export function InfoPanel({ width, height, focused, visible }: PanelProps): Reac
             <Row label={t('info-row-current-cwd')} value={formatProject(channel.workingDirectory!, homeDir())} />
             <Row label={t('info-row-current-branch')} value={branchText(channel.workingDirectoryGitBranch, channel.workingDirectoryGitStatus)} />
           </> : null}
+          {/* 只在工具调用转到非本地执行主机时出现（DSH exec-host bundle 的 workingDirectoryHost）。 */}
+          {executionHost !== undefined && (
+            <Row label={t('info-row-exec-host')} value={cleanRenderText(executionHost.id + ':' + executionHost.cwd, 200)} valueColor="warning" />
+          )}
         </Section>
         <Section title={t('info-section-model')}>
           <Row label={t('info-row-model')} value={channel.model !== '' ? channel.model : none} />

@@ -25,16 +25,16 @@ delete process.env.NO_COLOR
 
 const [React, xterm, ui, { Context }, { default: AgentRegistry },
   { default: AgentLoop }, { default: LlmRuntime, LlmAdapter, createUserMessage },
-  { default: SessionStore, SessionId }, { default: SessionProjectionRegistry },
-  { default: SystemPrompt }, { default: ToolRuntime }, NativeToolExecutor, { createChannel },
+  { sessionLayer, NativeTools, AGENT_LOOP_CONFIG, SessionId }, { default: SessionProjectionRegistry },
+  { default: SystemPrompt }, { default: ToolRuntime }, { createChannel },
   { mountChannelUi }, { registerTuiChannel }, { Chat }, { QuestionStore },
   { settled, findText, viewportLines, sleep },
 ] = await Promise.all([
   import('react'), import('@xterm/headless'), import('../src/ui.js'), import('@deepseek-ai/cordis'),
   import('@deepseek-ai/dsh-agent'), import('@deepseek-ai/dsh-agent-loop'),
-  import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-session'),
+  import('@deepseek-ai/dsh-llm'), import('./lib/dsh-runtime.mjs'),
   import('@deepseek-ai/dsh-session-projection'), import('@deepseek-ai/dsh-system-prompt'),
-  import('@deepseek-ai/dsh-tools'), import('@deepseek-ai/dsh-tool-executor-native'), import('../src/dsh-adapter/channel.js'),
+  import('@deepseek-ai/dsh-tools'), import('../src/dsh-adapter/channel.js'),
   import('../src/dsh-adapter/channel-ui.js'), import('../src/adapter/channel/host-registry.js'),
   import('../src/screens/Chat.js'), import('../src/channel/questions.js'), import('./lib/term-test.mjs'),
 ])
@@ -114,10 +114,10 @@ class Input extends PassThrough {
 
 async function mount(fullscreen: boolean, columns: number, mode: 'text' | 'reasoning' | 'error') {
   const ctx = new Context()
-  for (const plugin of [LlmRuntime, SessionStore, SessionProjectionRegistry, SystemPrompt, ToolRuntime, NativeToolExecutor, AgentRegistry]) {
+  for (const plugin of [LlmRuntime, ...sessionLayer(), SessionProjectionRegistry, SystemPrompt, ToolRuntime, NativeTools, AgentRegistry]) {
     await ctx.plugin(plugin)
   }
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, AGENT_LOOP_CONFIG)
   const adapter = new GatedAdapter(mode)
   ctx.llm.registerAdapter([provider], adapter)
   const handle = await ctx.agents.create({

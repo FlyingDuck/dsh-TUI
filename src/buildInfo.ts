@@ -72,13 +72,24 @@ const REGISTRY_SPEC = /^[\^~]?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/u
  * source, an upstream package built without the generator, a corrupt stamp).
  */
 export function readBuildInfo(): BuildInfo | null {
+  const candidates = runningFromSource()
+    ? [resolve(MODULE_DIR, '..', 'build-info.json')]
+    : [
+        resolve(MODULE_DIR, '..', 'build-info.json'),
+        resolve(MODULE_DIR, '..', '..', 'build-info.json'),
+      ]
   let parsed: unknown
-  try {
-    parsed = JSON.parse(readFileSync(resolve(MODULE_DIR, '..', 'build-info.json'), 'utf8'))
-  } catch {
-    return null
+  let loaded = false
+  for (const candidate of candidates) {
+    try {
+      parsed = JSON.parse(readFileSync(candidate, 'utf8'))
+      loaded = true
+      break
+    } catch {
+      // Try next relative level (lib/types/*.js vs lib/bundle/chunks/*.js).
+    }
   }
-  if (parsed === null || typeof parsed !== 'object') return null
+  if (!loaded || parsed === null || typeof parsed !== 'object') return null
   const record = parsed as Record<string, unknown>
   const field = (key: string): string | null => (typeof record[key] === 'string' ? record[key] : null)
   const notes = Array.isArray(record.notes)

@@ -30,6 +30,8 @@ export interface InputConvergence {
    *  undefined when none is. */
   provisionalDockIds?: string[]
 }
+type InputActions = Pick<ChannelState, 'submit' | 'steer' | 'removePending' | 'cancel' | 'interruptAndDeliver' | 'interruptAndDock' | 'deliverDocked' | 'swapDockedForDraft' | 'holdInputs'>
+
 export function createInputActions(
   getState: () => Pick<ChannelState, 'agentId' | 'pending' | 'cancelPending' | 'emit' | 'notify' | 'backendCapabilities' | 'status'>,
   getSession: () => AgentSession,
@@ -53,8 +55,148 @@ export function createInputActions(
     begin(restore: boolean): (outcome: CancelOutcome) => void
     invalidate(): void
   },
-): Pick<ChannelState, 'submit' | 'steer' | 'removePending' | 'cancel' | 'interruptAndDeliver' | 'interruptAndDock' | 'deliverDocked' | 'swapDockedForDraft' | 'holdInputs'> {
-  return {
+  onCancelPending?: (session: AgentSession) => void,
+): InputActions {
+  const dockAndInterrupt = (options?: { readonly restoreUnanswered?: true }, only?: ReadonlySet<string>): number => {
+    owner.assertActive()
+    const state = getState()
+    const session = getSession()
+    const abortTurn = !input.cancelInFlight
+    const retraction = session.capabilities.pendingRetraction
+    const targeted = retraction?.interrupt !== undefined
+    const shouldDock = (item: PendingMessage): boolean => item.docked !== true && (only === undefined || only.has(item.id))
+    const dockable = state.pending.filter(shouldDock)
+    const dockedNow = dockable.map(item => item.id)
+    if (dockable.length > 0) {
+      // Mark before the cancel fires: the discard events the backend's
+      // queue drop produces must not delete the previews (binding-feed
+      // keeps `docked` rows alive on discard; the dock owns them now).
+      state.pending = state.pending.map(item => shouldDock(item) ? { ...item, docked: true } : item)
+    }
+    state.cancelPending = true
+    if (!targeted && input.cancelInFlight && input.cancelCause === 'interrupt' && input.interruptReceiptPending === true) {
+      // The in-flight receipt's queue snapshot predates these rows: it
+      // cannot vouch for their backend copies. They join its uncovered
+      // set and are un-docked when it settles rather than riding a
+      // receipt that never saw them.
+      input.uncoveredDockIds?.push(...dockedNow)
+      // They are provisional dock rows for exactly the same reason (the
+      // receipt cannot vouch for them yet): view-only until it settles.
+      // Mutate, never replace: settle() clears this exact array.
+      if (input.provisionalDockIds === undefined) input.provisionalDockIds = [...dockedNow]
+      else input.provisionalDockIds.push(...dockedNow)
+      if (dockedNow.length > 0) state.emit()
+      return dockable.length
+    }
+    // A 'user' cancel already converging kept the backend queue
+    // (keepInbox); docking over it must still drop that queue or the
+    // parked previews would double with the backend's own next-turn run.
+    // An 'interrupt' abort whose receipt already settled is no longer
+    // dropping anything: the new rows need their own request.
+    input.cancelInFlight = true
+    input.cancelCause = 'interrupt'
+    input.interruptReceiptPending = true
+    const uncovered: string[] = []
+    input.uncoveredDockIds = uncovered
+    // Every row this request parks is provisional until its receipt
+    // vouches for it: the batch that fired the request (the receipt's
+    // own snapshot covers it) and every later joiner above alike.
+    // Rows an earlier request still holds stay held: that receipt can be
+    // outlived by this request (the aborted turn ended before it came
+    // back), and this one's later queue snapshot vouches for them too.
+    const enclosing = input.provisionalDockIds
+    const provisional: string[] = [...enclosing ?? [], ...dockedNow]
+    input.provisionalDockIds = provisional
+    const settleRecovery = interrupted?.begin(options?.restoreUnanswered === true)
+    // Emitting can itself start another interrupt. Publish the receipt and
+    // fence edits before any observer can act on the newly parked rows.
+    if (dockedNow.length > 0) state.emit()
+    let settled = false
+    const settle = (outcome: CancelOutcome, stillQueued: readonly string[]): void => {
+      if (settled) return
+      settled = true
+      settleRecovery?.(outcome)
+      // A newer request owns the bookkeeping once it replaced ours.
+      if (input.uncoveredDockIds === uncovered) {
+        input.uncoveredDockIds = undefined
+        input.interruptReceiptPending = false
+      }
+      // Synchronous targeted withdrawals can nest inside an inbox discard.
+      // Each invocation confirms only its own ids; the enclosing receipt
+      // still fences its rows until the earlier call returns.
+      if (input.provisionalDockIds === provisional) input.provisionalDockIds = targeted ? enclosing : undefined
+      // The channel moved to another session: its dock and its queue are
+      // not the ones this receipt speaks about.
+      if (getSession() !== session) return
+      // The session ended meanwhile: its end held every row and their
+      // backend copies went with it, so this answer neither un-docks them
+      // nor reports a queue that will still run.
+      if (session.status === 'disposed') return
+      // Every docked row this receipt cannot confirm dropped: the ids the
+      // backend says it kept, plus every row docked after the request
+      // fired (outside its snapshot). Those copies are still live: their
+      // previews go back to the normal claim/discard retirement and the
+      // dock never offers a second send on top of them. Only a confirmed
+      // answer graduates the provisional rows; any other verdict un-docks
+      // them too, so nothing keeps edit/re-send rights a late revocation
+      // could no longer reach.
+      const revoke = new Set([...stillQueued, ...uncovered])
+      if (outcome !== 'confirmed') for (const id of provisional) revoke.add(id)
+      // A separate discard can land synchronously during withdrawal. That
+      // copy is now known lost to the backend and owned by the orphan dock.
+      for (const item of state.pending) if (item.orphaned === true) revoke.delete(item.id)
+      // A newer request that carried our rows over holds them no longer
+      // than this answer needs.
+      const held = input.provisionalDockIds
+      if (!targeted && outcome === 'confirmed' && held !== undefined && held !== provisional) {
+        for (const id of provisional) {
+          const index = held.indexOf(id)
+          if (index !== -1 && !revoke.has(id)) held.splice(index, 1)
+        }
+      }
+      if (revoke.size > 0) {
+        let undocked = false
+        state.pending = state.pending.map(item => {
+          if (item.docked !== true || !revoke.has(item.id)) return item
+          undocked = true
+          return { ...item, docked: undefined }
+        })
+        if (undocked) state.emit()
+      }
+      // The unconfirmed legs are loud: a failed or answerless interrupt
+      // must not leave a success-shaped dock (or a silently failed Esc).
+      const notice = outcome === 'failed' ? t('interrupt-failed')
+        : revoke.size === 0 ? undefined
+        : t('interrupt-unconfirmed')
+      if (notice !== undefined) state.notify(notice, { color: 'warning', timeoutMs: 6000 })
+    }
+    if (retraction?.interrupt !== undefined) {
+      try {
+        const withdrawn = retraction.interrupt(dockedNow, { abortTurn })
+        const unconfirmed = new Set(dockedNow.filter(id => !withdrawn.has(id)))
+        // Claims retire their previews synchronously; they need no notice.
+        settle('confirmed', state.pending.filter(item => unconfirmed.has(item.id)).map(item => item.id))
+      } catch (error) {
+        settle('failed', dockedNow)
+        throw error
+      }
+    } else {
+      try {
+        void session.cancel('interrupt')
+          .then(receipt => { settle(receipt.outcome, receipt.stillQueued) })
+          // A backend that breaks the receipt contract by throwing gets the
+          // same revocation; the catch must not keep the dock.
+          .catch(() => { settle('failed', dockedNow) })
+      } catch (error) {
+        settle('failed', dockedNow)
+        throw error
+      }
+    }
+    onCancelPending?.(session)
+    return dockable.length
+  }
+
+  const actions = {
     submit(text, images = []) {
       owner.assertActive()
       const state = getState()
@@ -161,6 +303,7 @@ export function createInputActions(
         settleRecovery?.('failed')
         throw error
       }
+      onCancelPending?.(session)
     },
 
     /** Esc with queued input while a turn runs (Claude Code parity: "Press
@@ -175,115 +318,7 @@ export function createInputActions(
      *  twice. Returns the count docked; 0 means nothing new was parked
      *  (already-docked rows stay put; the caller may still plain-cancel). */
     interruptAndDock(options): number {
-      owner.assertActive()
-      const state = getState()
-      const session = getSession()
-      const dockable = state.pending.filter(item => item.docked !== true)
-      const dockedNow = dockable.map(item => item.id)
-      if (dockable.length > 0) {
-        // Mark before the cancel fires: the discard events the backend's
-        // queue drop produces must not delete the previews (binding-feed
-        // keeps `docked` rows alive on discard; the dock owns them now).
-        state.pending = state.pending.map(item => item.docked === true ? item : { ...item, docked: true })
-        state.emit()
-      }
-      state.cancelPending = true
-      if (input.cancelInFlight && input.cancelCause === 'interrupt' && input.interruptReceiptPending === true) {
-        // The in-flight receipt's queue snapshot predates these rows: it
-        // cannot vouch for their backend copies. They join its uncovered
-        // set and are un-docked when it settles rather than riding a
-        // receipt that never saw them.
-        input.uncoveredDockIds?.push(...dockedNow)
-        // They are provisional dock rows for exactly the same reason (the
-        // receipt cannot vouch for them yet): view-only until it settles.
-        // Mutate, never replace: settle() clears this exact array.
-        if (input.provisionalDockIds === undefined) input.provisionalDockIds = [...dockedNow]
-        else input.provisionalDockIds.push(...dockedNow)
-        return dockable.length
-      }
-      // A 'user' cancel already converging kept the backend queue
-      // (keepInbox); docking over it must still drop that queue or the
-      // parked previews would double with the backend's own next-turn run.
-      // An 'interrupt' abort whose receipt already settled is no longer
-      // dropping anything: the new rows need their own request.
-      input.cancelInFlight = true
-      input.cancelCause = 'interrupt'
-      input.interruptReceiptPending = true
-      const uncovered: string[] = []
-      input.uncoveredDockIds = uncovered
-      // Every row this request parks is provisional until its receipt
-      // vouches for it: the batch that fired the request (the receipt's
-      // own snapshot covers it) and every later joiner above alike.
-      // Rows an earlier request still holds stay held: that receipt can be
-      // outlived by this request (the aborted turn ended before it came
-      // back), and this one's later queue snapshot vouches for them too.
-      const provisional: string[] = [...input.provisionalDockIds ?? [], ...dockedNow]
-      input.provisionalDockIds = provisional
-      const settleRecovery = interrupted?.begin(options?.restoreUnanswered === true)
-      let settled = false
-      const settle = (outcome: CancelOutcome, stillQueued: readonly string[]): void => {
-        if (settled) return
-        settled = true
-        settleRecovery?.(outcome)
-        // A newer request owns the bookkeeping once it replaced ours.
-        if (input.uncoveredDockIds === uncovered) {
-          input.uncoveredDockIds = undefined
-          input.interruptReceiptPending = false
-        }
-        if (input.provisionalDockIds === provisional) input.provisionalDockIds = undefined
-        // The channel moved to another session: its dock and its queue are
-        // not the ones this receipt speaks about.
-        if (getSession() !== session) return
-        // The session ended meanwhile: its end held every row and their
-        // backend copies went with it, so this answer neither un-docks them
-        // nor reports a queue that will still run.
-        if (session.status === 'disposed') return
-        // Every docked row this receipt cannot confirm dropped: the ids the
-        // backend says it kept, plus every row docked after the request
-        // fired (outside its snapshot). Those copies are still live: their
-        // previews go back to the normal claim/discard retirement and the
-        // dock never offers a second send on top of them. Only a confirmed
-        // answer graduates the provisional rows; any other verdict un-docks
-        // them too, so nothing keeps edit/re-send rights a late revocation
-        // could no longer reach.
-        const revoke = new Set([...stillQueued, ...uncovered])
-        if (outcome !== 'confirmed') for (const id of provisional) revoke.add(id)
-        // A newer request that carried our rows over holds them no longer
-        // than this answer needs.
-        const held = input.provisionalDockIds
-        if (outcome === 'confirmed' && held !== undefined && held !== provisional) {
-          for (const id of provisional) {
-            const index = held.indexOf(id)
-            if (index !== -1 && !revoke.has(id)) held.splice(index, 1)
-          }
-        }
-        if (revoke.size > 0) {
-          let undocked = false
-          state.pending = state.pending.map(item => {
-            if (item.docked !== true || !revoke.has(item.id)) return item
-            undocked = true
-            return { ...item, docked: undefined }
-          })
-          if (undocked) state.emit()
-        }
-        // The unconfirmed legs are loud: a failed or answerless interrupt
-        // must not leave a success-shaped dock (or a silently failed Esc).
-        const notice = outcome === 'failed' ? t('interrupt-failed')
-          : revoke.size === 0 ? undefined
-          : t('interrupt-unconfirmed')
-        if (notice !== undefined) state.notify(notice, { color: 'warning', timeoutMs: 6000 })
-      }
-      try {
-        void session.cancel('interrupt')
-          .then(receipt => { settle(receipt.outcome, receipt.stillQueued) })
-          // A backend that breaks the receipt contract by throwing gets the
-          // same revocation; the catch must not keep the dock.
-          .catch(() => { settle('failed', dockedNow) })
-      } catch (error) {
-        settle('failed', dockedNow)
-        throw error
-      }
-      return dockable.length
+      return dockAndInterrupt(options)
     },
 
     /** Send every docked message now (⏎ on an empty draft, or the clickable
@@ -407,7 +442,7 @@ export function createInputActions(
       const queued = inputs
         .map(input => typeof input === 'string'
           ? { text: input, images: [] as readonly ComposerImageRef[], previousId: undefined, contexts: undefined }
-          : { text: input.text, images: [...(input.images ?? [])], previousId: input.pendingId, contexts: undefined })
+          : { text: input.text, images: [...(input.images ?? [])], previousId: input.pendingId, contexts: input.contexts })
         .filter(input => input.text.trim() !== '')
       if (queued.length === 0) return 0
       // Ctrl+Enter replaces the old prompt; it is never a recovery gesture.
@@ -426,19 +461,31 @@ export function createInputActions(
       // interrupt delivery; fake/embedded agents may not emit turn/end.
       // (Exception: an in-flight 'user' cancel kept the backend queue, so
       // drop it now or the re-queue below would double with its own run.)
-      if (!input.cancelInFlight || input.cancelCause === 'user') {
-        input.cancelInFlight = true
-        input.cancelCause = 'interrupt'
-        try {
-          void session.cancel('interrupt')
-        } catch (error) {
-          releaseCapacity?.()
-          endTransfer?.()
-          throw error
-        }
-      }
-      state.cancelPending = true
+      // The cancellation observer captures this sequence. Publish the new
+      // owner before docking, observation, or any synchronous inbox callback.
       const token = ++input.interruptSeq
+      const scoped = session.capabilities.pendingRetraction?.interrupt !== undefined
+      const needsCancel = !input.cancelInFlight || input.cancelCause === 'user'
+      try {
+        if (scoped) {
+          // Use the same confirmed dock as Esc. It holds the withdrawn rows
+          // even if another Ctrl+Enter supersedes this draft before deliver().
+          const selected = new Set(queued.flatMap(entry => entry.previousId === undefined ? [] : [entry.previousId]))
+          dockAndInterrupt(undefined, selected)
+        } else {
+          if (needsCancel) {
+            input.cancelInFlight = true
+            input.cancelCause = 'interrupt'
+            void session.cancel('interrupt')
+          }
+          state.cancelPending = true
+          onCancelPending?.(session)
+        }
+      } catch (error) {
+        releaseCapacity?.()
+        endTransfer?.()
+        throw error
+      }
       const deliver = (): void => {
         releaseCapacity?.()
         try {
@@ -447,9 +494,13 @@ export function createInputActions(
           if (input.interruptSeq !== token || getSession() !== session) return
           const heldHere = (id: string): boolean => input.provisionalDockIds?.includes(id) === true
           const docked = state.pending.filter(item => item.docked === true && !heldHere(item.id))
+          // On a targeted backend the confirmed dock already owns the
+          // withdrawn inputs. A racing claim removed its row and cannot be
+          // re-sent from the composer's older snapshot.
+          const send = scoped ? queued.filter(entry => entry.previousId === undefined) : queued
           const deliveries = [
             ...docked.map(entry => ({ ...entry, previousId: entry.id, local: outgoing?.hasOutgoing(entry.id) !== true })),
-            ...queued.map(entry => ({ ...entry, local: false })),
+            ...send.map(entry => ({ ...entry, local: false })),
           ]
           for (const entry of deliveries) {
             // A real user event can beat cancellation. Local dock-swap rows
@@ -472,5 +523,6 @@ export function createInputActions(
       queueMicrotask(deliver)
       return queued.length
     },
-  }
+  } satisfies InputActions
+  return actions
 }

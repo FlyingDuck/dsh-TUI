@@ -48,6 +48,7 @@ export type ChannelActionDelegates = Pick<ChannelState,
   | 'listForeignSessions'
   | 'importForeignSession'
   | 'bindApprovalStore'
+  | 'bindQuestionStore'
   | 'agentViewRows'
   | 'subscribeAgentView'
   | 'dispatchBackgroundAgent'
@@ -73,6 +74,9 @@ export type ChannelActionDelegates = Pick<ChannelState,
   | 'initWorkspace'
   | 'doctorInfo'
   | 'pluginsInfo'
+  | 'pluginPanelAvailable'
+  | 'pluginPanelBundles'
+  | 'subscribePluginBundles'
   | 'listSubagents'
 > & {
   runLocalCommand(command: string, includeInContext: boolean): Promise<void>
@@ -132,6 +136,7 @@ export function createChannelActionMethods(
     listForeignSessions: (agentId, onRow) => getReadyActions().listForeignSessions(agentId, onRow),
     importForeignSession: (agentId, key) => getReadyActions().importForeignSession(agentId, key),
     bindApprovalStore: store => getReadyActions().bindApprovalStore(store),
+    bindQuestionStore: store => getReadyActions().bindQuestionStore(store),
     agentViewRows: () => getReadyActions().agentViewRows(),
     subscribeAgentView: listener => getReadyActions().subscribeAgentView(listener),
     dispatchBackgroundAgent: prompt => getReadyActions().dispatchBackgroundAgent(prompt),
@@ -157,6 +162,9 @@ export function createChannelActionMethods(
     initWorkspace: () => getReadyActions().initWorkspace(),
     doctorInfo: () => getReadyActions().doctorInfo(),
     pluginsInfo: args => getReadyActions().pluginsInfo(args),
+    pluginPanelAvailable: () => getReadyActions().pluginPanelAvailable(),
+    async pluginPanelBundles() { return getReadyActions().pluginPanelBundles() },
+    subscribePluginBundles: listener => getReadyActions().subscribePluginBundles(listener),
     listSubagents: () => getReadyActions().listSubagents(),
   }
 }
@@ -255,6 +263,7 @@ export function createUnavailableActionDelegates(
     listForeignSessions: () => refuseAsync('migrate', []),
     importForeignSession: () => refuseAsync('migrate', { kind: 'failed', reason: 'unknown-source' } as const),
     bindApprovalStore: () => undefined,
+    bindQuestionStore: () => undefined,
     agentViewRows: () => NO_AGENT_VIEW_ROWS,
     subscribeAgentView: () => () => undefined,
     dispatchBackgroundAgent: () => refuseAsync('agentview', { ok: false, reason: 'unavailable' } as const),
@@ -288,6 +297,9 @@ export function createUnavailableActionDelegates(
     initWorkspace: () => refuse('init', null),
     doctorInfo: () => unavailableLines('doctor'),
     pluginsInfo: () => Promise.resolve(unavailableLines('plugin')),
+    pluginPanelAvailable: () => false,
+    pluginPanelBundles: () => Promise.resolve([]),
+    subscribePluginBundles: () => () => undefined,
     listSubagents: () => Promise.resolve(unavailableLines('agents')),
   }
 }
